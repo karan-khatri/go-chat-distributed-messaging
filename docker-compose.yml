@@ -1,0 +1,377 @@
+services:
+  # ── Infrastructure ──────────────────────────────────────────────────────────
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: chat-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: postgres
+    # No host port binding — only reachable on the internal Docker network.
+    # For local DB inspection: docker exec -it chat-postgres psql -U postgres
+    expose:
+      - "5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-dbs.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - chat-network
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  redis:
+    image: redis:7-alpine
+    container_name: chat-redis
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-changeme-redis}
+    # No host port binding — only reachable on the internal Docker network.
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-changeme-redis} ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - chat-network
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+
+  mosquitto:
+    build:
+      context: deployments/mosquitto
+      dockerfile: Dockerfile
+    container_name: chat-mosquitto
+    environment:
+      - MQTT_USERNAME=${MQTT_USERNAME:-chatapp}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-changeme-set-MQTT_PASSWORD-in-env}
+    # Only expose internally. WS on 9001 is for future browser MQTT clients on the same network.
+    expose:
+      - "1883"
+      - "9001"
+    volumes:
+      - mosquitto_data:/mosquitto/data
+      - mosquitto_log:/mosquitto/log
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -t '$$SYS/#' -C 1 -i healthcheck -W 3 -u ${MQTT_USERNAME:-chatapp} -P ${MQTT_PASSWORD:-changeme-set-MQTT_PASSWORD-in-env}"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - chat-network
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: chat-mailhog
+    expose:
+      - "1025"   # SMTP — reachable by auth-service on the internal network
+    ports:
+      - "8025:8025"  # Web UI — http://localhost:8025
+    networks:
+      - chat-network
+    deploy:
+      resources:
+        limits:
+          memory: 64m
+
+  # ── Application services ────────────────────────────────────────────────────
+  # NOTE: Internal services (8081-8085) are NOT exposed on host ports.
+  # All external traffic enters through the API gateway on port 8080.
+  # To inspect a service directly during development, add a ports mapping in
+  # docker-compose.override.yml — do NOT add it here.
+
+  auth-service:
+    build:
+      context: .
+      dockerfile: services/auth-service/Dockerfile
+    container_name: chat-auth-service
+    expose:
+      - "8081"
+    environment:
+      - PORT=8081
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - DB_NAME=auth_db
+      - JWT_SECRET=${JWT_SECRET}
+      - JWT_EXPIRY=15m
+      - REFRESH_TOKEN_EXPIRY=7d
+      - MQTT_BROKER=tcp://mosquitto:1883
+      - MQTT_CLIENT_ID=auth-service
+      - MQTT_USERNAME=${MQTT_USERNAME:-chatapp}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-changeme-set-MQTT_PASSWORD-in-env}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - SMTP_FROM=${SMTP_FROM:-}
+      - APP_BASE_URL=${APP_BASE_URL:-http://localhost:5173}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+      mailhog:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - chat-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+
+  user-service:
+    build:
+      context: .
+      dockerfile: services/user-service/Dockerfile
+    container_name: chat-user-service
+    expose:
+      - "8082"
+    environment:
+      - PORT=8082
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - DB_NAME=user_db
+      - JWT_SECRET=${JWT_SECRET}
+      - MQTT_BROKER=tcp://mosquitto:1883
+      - MQTT_CLIENT_ID=user-service
+      - MQTT_USERNAME=${MQTT_USERNAME:-chatapp}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-changeme-set-MQTT_PASSWORD-in-env}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - INTERNAL_SECRET=${INTERNAL_SECRET}
+    volumes:
+      - user_avatars:/app/uploads/avatars
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8082/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - chat-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+
+  chat-service:
+    build:
+      context: .
+      dockerfile: services/chat-service/Dockerfile
+    container_name: chat-chat-service
+    expose:
+      - "8083"
+    environment:
+      - PORT=8083
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - DB_NAME=chat_db
+      - JWT_SECRET=${JWT_SECRET}
+      - USER_SERVICE_URL=http://user-service:8082
+      - MQTT_BROKER=tcp://mosquitto:1883
+      - MQTT_CLIENT_ID=chat-service
+      - MQTT_USERNAME=${MQTT_USERNAME:-chatapp}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-changeme-set-MQTT_PASSWORD-in-env}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - INTERNAL_SECRET=${INTERNAL_SECRET}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8083/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - chat-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: services/notification-service/Dockerfile
+    container_name: chat-notification-service
+    expose:
+      - "8084"
+    environment:
+      - PORT=8084
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - DB_NAME=notification_db
+      - JWT_SECRET=${JWT_SECRET}
+      - MQTT_BROKER=tcp://mosquitto:1883
+      - MQTT_CLIENT_ID=notification-service
+      - MQTT_USERNAME=${MQTT_USERNAME:-chatapp}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-changeme-set-MQTT_PASSWORD-in-env}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8084/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - chat-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+  presence-service:
+    build:
+      context: .
+      dockerfile: services/presence-service/Dockerfile
+    container_name: chat-presence-service
+    expose:
+      - "8085"
+    environment:
+      - PORT=8085
+      - JWT_SECRET=${JWT_SECRET}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - MQTT_BROKER=tcp://mosquitto:1883
+      - MQTT_CLIENT_ID=presence-service
+      - MQTT_USERNAME=${MQTT_USERNAME:-chatapp}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-changeme-set-MQTT_PASSWORD-in-env}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8085/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - chat-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    container_name: chat-api-gateway
+    ports:
+      - "8080:8080"  # The ONLY service exposed to the host
+    environment:
+      - PORT=8080
+      - AUTH_SERVICE_URL=http://auth-service:8081
+      - USER_SERVICE_URL=http://user-service:8082
+      - CHAT_SERVICE_URL=http://chat-service:8083
+      - NOTIFICATION_SERVICE_URL=http://notification-service:8084
+      - PRESENCE_SERVICE_URL=http://presence-service:8085
+      - JWT_SECRET=${JWT_SECRET}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      user-service:
+        condition: service_healthy
+      chat-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+      presence-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - chat-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  mosquitto_data:
+    driver: local
+  mosquitto_log:
+    driver: local
+  user_avatars:
+    driver: local
+
+networks:
+  chat-network:
+    driver: bridge
